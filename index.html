@@ -11976,7 +11976,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       return;
     }
 
-    // Asegura hidratación si la tarjeta era diferida (v00194)
     if (typeof window.perfHydrateImmediateCard === 'function') {
       window.perfHydrateImmediateCard(card);
     }
@@ -12012,7 +12011,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       const captureHeight = Math.max(80, Math.ceil(clone.scrollHeight || clone.getBoundingClientRect().height || 0));
       if (!captureWidth || !captureHeight) throw new Error('No se pudo calcular el tamaño de la tarjeta.');
 
-      // Calcular escala segura para no exceder límites de canvas en Android/iOS
       const maxDim = mobile ? 3800 : 7600;
       const maxPixels = mobile ? 3600000 : 7500000;
       let scale = mobile ? Math.min(window.devicePixelRatio || 1.25, 1.35) : Math.min(window.devicePixelRatio || 1.5, 1.5);
@@ -12040,7 +12038,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         windowWidth: captureWidth,
         windowHeight: captureHeight,
         onclone: function (clonedDoc) {
-          // Oculta todo el resto del DOM en el clon: captura instantánea, sin scroll ni recortes
           const clonedHost = clonedDoc.querySelector('[data-v195-capture-host="1"]');
           if (clonedDoc.body && clonedHost) {
             Array.from(clonedDoc.body.children).forEach((child) => {
@@ -12064,7 +12061,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       const filename = `${room}.${ext}`;
       const file = new File([blob], filename, { type: mimeType, lastModified: Date.now() });
 
-      // Liberar recursos del clon antes de abrir el diálogo nativo
       canvas.width = 1;
       canvas.height = 1;
       canvas = null;
@@ -12082,7 +12078,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
           return;
         } catch (shareErr) {
           if (shareErr && shareErr.name === 'AbortError') return;
-          // Si expiró el gesto de usuario o falló, ofrecemos vista previa con botón directo (nuevo gesto)
           console.warn('Compartir tarjeta requiere nuevo gesto o respaldo:', shareErr);
           v195OpenReadyCardShareModal(file, blob);
           return;
@@ -12112,10 +12107,141 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
   try { shareImmediateCard = window.shareImmediateCard; } catch (e) {}
 
   /* =========================================================================
-     2. VALIDAR: VIDEO RENDERIZADO Y COMPARTIDO COMPLETO (SIN CORTE A 3 SEG)
+     2. VALIDAR: VIDEO COMPLETO + DETECCIÓN DEL PRIMER FOTOGRAMA CON IMAGEN
      ========================================================================= */
   const V195_UPC_LOGO_URL = 'https://raw.githubusercontent.com/dashboardupc/dash/refs/heads/main/images/logo-white-upc.png';
   let v195LogoPromise = null;
+
+  // Canvas ligero reutilizable para detectar si un fotograma es negro
+  const v195ProbeCanvas = document.createElement('canvas');
+  v195ProbeCanvas.width = 32;
+  v195ProbeCanvas.height = 32;
+  const v195ProbeCtx = v195ProbeCanvas.getContext('2d', { willReadFrequently: true });
+
+  function v195IsVideoFrameBlack(videoEl) {
+    if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight || !v195ProbeCtx) return true;
+    try {
+      v195ProbeCtx.clearRect(0, 0, 32, 32);
+      v195ProbeCtx.drawImage(videoEl, 0, 0, 32, 32);
+      const data = v195ProbeCtx.getImageData(0, 0, 32, 32).data;
+      let nonBlack = 0;
+      let maxChannel = 0;
+      const total = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        const m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        if (m > maxChannel) maxChannel = m;
+        if (m > 16) nonBlack++;
+      }
+      // Si más del 96 % de los píxeles son negros o no supera luminancia mínima, es un fotograma negro
+      return (nonBlack / total) < 0.04 || maxChannel < 20;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function v195SeekVideo(videoEl, seconds) {
+    return new Promise((resolve) => {
+      const target = Math.max(0, Number(seconds) || 0);
+      if (Math.abs((videoEl.currentTime || 0) - target) < 0.008 && videoEl.readyState >= 2) {
+        requestAnimationFrame(() => resolve());
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        videoEl.removeEventListener('seeked', done);
+        requestAnimationFrame(() => resolve());
+      };
+      videoEl.addEventListener('seeked', done, { once: true });
+      setTimeout(done, 550);
+      try {
+        videoEl.currentTime = target;
+      } catch (e) {
+        done();
+      }
+    });
+  }
+
+  async function v195FindFirstVisibleFrame(videoEl, duration) {
+    const safeMax = Number.isFinite(duration) && duration > 0.12 ? Math.max(0.05, duration - 0.05) : 0;
+    if (safeMax <= 0) {
+      return { time: 0, found: !v195IsVideoFrameBlack(videoEl) };
+    }
+    const candidates = [0.04, 0.12, 0.24, 0.40, 0.65, 1.00, 1.50, 2.20, 3.00].filter((t) => t <= safeMax);
+    if (!candidates.length) candidates.push(safeMax);
+
+    for (let i = 0; i < candidates.length; i++) {
+      await v195SeekVideo(videoEl, candidates[i]);
+      if (!v195IsVideoFrameBlack(videoEl)) {
+        return { time: candidates[i], found: true };
+      }
+    }
+    // Respaldo si todo el inicio fue grabado en oscuridad total
+    const fallbackTime = Math.min(0.12, safeMax);
+    await v195SeekVideo(videoEl, fallbackTime);
+    return { time: fallbackTime, found: false };
+  }
+
+  async function v195ApplyVisibleVideoPreview(previewEl, blobUrl) {
+    if (!previewEl || !blobUrl) return;
+    previewEl.playsInline = true;
+    previewEl.setAttribute('playsinline', '');
+    previewEl.setAttribute('webkit-playsinline', '');
+    previewEl.preload = 'auto';
+
+    // Extrae el primer fotograma con imagen real y lo asigna como poster + posición inicial
+    let probeVideo = null;
+    let posterCanvas = null;
+    let visibleTime = 0.08;
+    try {
+      probeVideo = document.createElement('video');
+      probeVideo.style.cssText = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;';
+      probeVideo.muted = true;
+      probeVideo.defaultMuted = true;
+      probeVideo.playsInline = true;
+      probeVideo.preload = 'auto';
+      document.body.appendChild(probeVideo);
+      probeVideo.src = blobUrl;
+
+      await new Promise((resolve, reject) => {
+        probeVideo.onloadeddata = resolve;
+        probeVideo.onerror = reject;
+        setTimeout(resolve, 2500);
+      });
+
+      const dur = Number.isFinite(probeVideo.duration) ? probeVideo.duration : 0;
+      const found = await v195FindFirstVisibleFrame(probeVideo, dur);
+      visibleTime = found.time || 0.08;
+
+      if (probeVideo.videoWidth && probeVideo.videoHeight) {
+        const maxW = 480;
+        const ratio = Math.min(1, maxW / probeVideo.videoWidth);
+        posterCanvas = document.createElement('canvas');
+        posterCanvas.width = Math.max(2, Math.round(probeVideo.videoWidth * ratio));
+        posterCanvas.height = Math.max(2, Math.round(probeVideo.videoHeight * ratio));
+        posterCanvas.getContext('2d', { alpha: false }).drawImage(probeVideo, 0, 0, posterCanvas.width, posterCanvas.height);
+        previewEl.poster = posterCanvas.toDataURL('image/jpeg', 0.85);
+      }
+    } catch (e) {
+      console.warn('No se pudo extraer miniatura inicial del video:', e);
+    } finally {
+      if (posterCanvas) { posterCanvas.width = posterCanvas.height = 1; }
+      if (probeVideo) {
+        try { probeVideo.pause(); probeVideo.removeAttribute('src'); probeVideo.load(); probeVideo.remove(); } catch (e) {}
+      }
+    }
+
+    previewEl.src = blobUrl;
+    previewEl.classList.remove('hidden');
+    previewEl.addEventListener('loadeddata', () => {
+      if (previewEl.paused && visibleTime > 0) {
+        try { previewEl.currentTime = visibleTime; } catch (e) {}
+      }
+    }, { once: true });
+    try { previewEl.load(); } catch (e) {}
+  }
 
   function v195GetStampLogo() {
     if (!v195LogoPromise) {
@@ -12141,7 +12267,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
     return [pavilion, aula, v195DateStamp()].filter(Boolean).join(' ');
   }
 
-  // Crea una capa transparente cacheada con logo + fecha/hora + marca de agua del aula
   function v195BuildOverlayCanvas(width, height, entry, logo) {
     const oc = document.createElement('canvas');
     oc.width = width;
@@ -12238,7 +12363,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       const timer = setTimeout(() => done(NaN), 4000);
       v.onloadedmetadata = () => {
         if (v.duration === Infinity) {
-          // Algunos WebM/MP4 reportan Infinity hasta hacer seek al final
           v.ontimeupdate = () => {
             v.ontimeupdate = null;
             clearTimeout(timer);
@@ -12303,7 +12427,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
 
     try {
       videoEl = document.createElement('video');
-      // Mantener el <video> en el DOM (invisible) impide que móviles suspendan la reproducción a los ~3s
       videoEl.style.cssText = 'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;';
       videoEl.playsInline = true;
       videoEl.setAttribute('playsinline', '');
@@ -12328,14 +12451,10 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       });
 
       const origDuration = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
-      if (videoEl.currentTime > 0.02) {
-        await new Promise((resolve) => {
-          const done = () => { videoEl.removeEventListener('seeked', done); resolve(); };
-          videoEl.addEventListener('seeked', done, { once: true });
-          videoEl.currentTime = 0;
-          setTimeout(done, 400);
-        });
-      }
+
+      // Buscar el primer fotograma con imagen visible para que la vista previa y el inicio nunca salgan negros
+      const firstVisible = await v195FindFirstVisibleFrame(videoEl, origDuration);
+      const startOffset = firstVisible.time || 0;
 
       const size = v195GetVideoOutputSize(videoEl.videoWidth || 720, videoEl.videoHeight || 1280, quality);
       canvas = document.createElement('canvas');
@@ -12345,11 +12464,10 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       const logo = await v195GetStampLogo();
       const fps = quality === 'fast' ? 24 : 30;
 
-      // Capa de marca de agua pre-renderizada (solo se regenera si cambia el minuto)
       let currentMinuteKey = v195DateStamp();
       overlayCanvas = v195BuildOverlayCanvas(canvas.width, canvas.height, entry, logo);
 
-      // Pintar primer fotograma real antes de iniciar captura
+      // Pintar el primer fotograma visible (ya validado como no negro) antes de arrancar la grabación
       ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
       ctx.drawImage(overlayCanvas, 0, 0);
 
@@ -12384,11 +12502,11 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
           : ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']);
       const mime = mimeList.find((m) => m && MediaRecorder.isTypeSupported(m)) || '';
 
-      // Bitrate equilibrado: mantiene peso debajo del límite de WhatsApp para evitar recortes automáticos
+      const expectedDuration = Math.max(0.5, origDuration - startOffset);
       const baseBps = quality === 'fast' ? 1400000 : (quality === 'fullhd' ? 3800000 : 2400000);
       const audioBitsPerSecond = quality === 'fast' ? 64000 : 96000;
       const targetMaxBytes = (quality === 'fullhd' ? 24 : 14.8) * 1024 * 1024;
-      const maxBpsByDuration = origDuration > 1 ? Math.floor((targetMaxBytes * 8) / origDuration) - audioBitsPerSecond : baseBps;
+      const maxBpsByDuration = expectedDuration > 1 ? Math.floor((targetMaxBytes * 8) / expectedDuration) - audioBitsPerSecond : baseBps;
       const videoBitsPerSecond = Math.max(900000, Math.min(baseBps, maxBpsByDuration));
 
       const recOptions = mime
@@ -12405,12 +12523,12 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         rec.onerror = (e) => reject((e && e.error) || new Error('Error en MediaRecorder'));
       });
 
-      // IMPORTANTE: Iniciar rec.start() SIN timeslice evita generar fMP4 fragmentado que WhatsApp corta a ~3s
+      // rec.start() sin timeslice evita MP4 fragmentado (corte de ~3s en WhatsApp)
+      rec.start();
       await videoEl.play();
       if (audioContext && audioContext.state === 'suspended') {
         try { await audioContext.resume(); } catch (e) {}
       }
-      rec.start();
 
       await new Promise((resolve, reject) => {
         let finished = false;
@@ -12424,7 +12542,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
           if (finished) return;
           finished = true;
           cleanupTimers();
-          // Pintar el último fotograma disponible antes de cerrar
           try {
             ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
             ctx.drawImage(overlayCanvas, 0, 0);
@@ -12463,7 +12580,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         videoEl.onended = finish;
         videoEl.onerror = () => { cleanupTimers(); reject(new Error('Error durante la reproducción del video.')); };
 
-        // Respaldo constante: asegura frames fluidos incluso si rVFC se espacia
         fallbackTimer = setInterval(() => {
           if (finished) return;
           renderFrame();
@@ -12478,7 +12594,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         renderFrame();
       });
 
-      // Breve margen para que el encoder vacíe los últimos fotogramas/audio antes de detener
       await new Promise((r) => setTimeout(r, 150));
       if (rec.state !== 'inactive') rec.stop();
       await stopped;
@@ -12494,7 +12609,7 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         `${sanitizeImmediateFilename((entry && entry.aula) || 'ambiente')}-${Date.now()}.${ext}`,
         { type: finalType, lastModified: Date.now() }
       );
-      return { file: resultFile, origDuration };
+      return { file: resultFile, origDuration, expectedDuration };
     } finally {
       try {
         if (videoEl) { videoEl.pause(); videoEl.removeAttribute('src'); videoEl.load(); videoEl.remove(); }
@@ -12522,9 +12637,8 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
       let attempt = await v195RenderVideoPass(file, entry, quality, { includeAudio: true, statusEl: msg });
       let stampedDur = await v195ProbeVideoDuration(attempt.file);
 
-      // Si el navegador truncó el video (ej. 3s de un video de 15s), reintentar en modo seguro sin AudioContext
-      if (attempt.origDuration >= 4 && Number.isFinite(stampedDur) && stampedDur < attempt.origDuration * 0.78) {
-        console.warn(`Duración recortada detectada (${stampedDur.toFixed(1)}s de ${attempt.origDuration.toFixed(1)}s). Reintentando en modo estable...`);
+      if (attempt.expectedDuration >= 4 && Number.isFinite(stampedDur) && stampedDur < attempt.expectedDuration * 0.78) {
+        console.warn(`Duración recortada detectada (${stampedDur.toFixed(1)}s de ${attempt.expectedDuration.toFixed(1)}s). Reintentando en modo estable...`);
         msg.textContent = 'Optimizando compatibilidad del video completo...';
         const retry = await v195RenderVideoPass(file, entry, quality, {
           includeAudio: false,
@@ -12538,8 +12652,7 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         }
       }
 
-      // Última salvaguarda: nunca entregar un archivo truncado si el original está íntegro
-      if (attempt.origDuration >= 4 && Number.isFinite(stampedDur) && stampedDur < attempt.origDuration * 0.7) {
+      if (attempt.expectedDuration >= 4 && Number.isFinite(stampedDur) && stampedDur < attempt.expectedDuration * 0.7) {
         console.warn('No se pudo conservar la duración completa al recodificar; se usará el video original completo.');
         return file;
       }
@@ -12574,7 +12687,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
     info.textContent = `Video listo para compartir: ${durText}${mb} MB`;
   }
 
-  // Reemplaza limpiamente los múltiples listeners previos de #immediateValidationVideoInput por uno solo ordenado
   const v195BaseOpenValidation = window.openImmediateValidationModal;
   window.openImmediateValidationModal = function () {
     const res = v195BaseOpenValidation.apply(this, arguments);
@@ -12597,7 +12709,7 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
           immediateUtilityModalState.videoFile = null;
           immediateUtilityModalState.processedVideoFile = null;
           const prev = document.getElementById('immediateValidationVideoPreview');
-          if (prev) { prev.removeAttribute('src'); prev.classList.add('hidden'); }
+          if (prev) { prev.removeAttribute('src'); prev.removeAttribute('poster'); prev.classList.add('hidden'); }
           document.getElementById('v195VideoReadyMeta')?.remove();
           return;
         }
@@ -12623,8 +12735,7 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
             }
             const nextUrl = URL.createObjectURL(stamped);
             preview.dataset.blobUrl = nextUrl;
-            preview.src = nextUrl;
-            preview.classList.remove('hidden');
+            await v195ApplyVisibleVideoPreview(preview, nextUrl);
           }
           const finalDur = await v195ProbeVideoDuration(stamped);
           v195ShowVideoReadyMeta(stamped, finalDur);
@@ -12637,7 +12748,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
   };
   try { openImmediateValidationModal = window.openImmediateValidationModal; } catch (e) {}
 
-  // Compartir video directo usando el File ya listo (sin re-envolverlo innecesariamente) y con respaldo para Android
   window.shareImmediateValidationVideo = async function () {
     const entry = immediateUtilityModalState && immediateUtilityModalState.entry;
     if (!entry) return;
@@ -12674,7 +12784,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
           return;
         } catch (err) {
           if (err && err.name === 'AbortError') return;
-          // Algunas apps Android rechazan files + text combinados en video: reintentar solo files y copiar el texto
           try {
             await navigator.share({ files: [sourceFile] });
             try { await copySimpleTextToClipboard(text); } catch (e) {}
@@ -12687,7 +12796,6 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
         }
       }
 
-      // Respaldo seguro si el navegador no soporta compartir video directo
       await copySimpleTextToClipboard(text);
       v195DownloadBlob(sourceFile, sourceFile.name);
       persistValidation();
@@ -12710,6 +12818,7 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
   try { shareImmediateValidationVideo = window.shareImmediateValidationVideo; } catch (e) {}
 })();
 </script>
+
 
 </body>
 </html>
