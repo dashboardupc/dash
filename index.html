@@ -4,7 +4,7 @@
 Proyecto : Dashboard UPC - el dash
 Autor    : Percy Salgado (UPC - Campus Monterrico)
 Licencia : MIT License
-Versión  : v.00195 (Octubre 2026)
+Versión  : v.00196 (Diciembre 2026)
 ==============================================================================
 
 Descripción:
@@ -14,7 +14,7 @@ realizadas en Ambientes Académicos de la UPC
 Historial:
 - Idea y diseño conceptual iniciados entre el 2023 y el 2024.
 - Primeras versiones desarrolladas en fines de 2024.
-- Última versión estable: v.00195 (Noviembre de 2026).
+- Última versión estable: v.00196 (Diciembre de 2026).
 
 Propósito:
 Centralizar y optimizar la administración de horarios, recursos y actividades
@@ -1803,7 +1803,7 @@ window.DASHBOARD_FLOATING_VIDEO_URLS = {
     <!-- Footer -->
     <div class="footer">
         <div class="container">
-            <p class="mb-0">© 2026 Dashboard UPC <em>(El dash)</em> v.00195.2 - <a href="mailto:percy.salgado@upc.pe?subject=Sobre el dash">Feedback</a></p>
+            <p class="mb-0">© 2026 Dashboard UPC <em>(El dash)</em> v.00196 - <a href="mailto:percy.salgado@upc.pe?subject=Sobre el dash">Feedback</a></p>
         </div>
     </div>
 
@@ -12818,7 +12818,232 @@ try{shareImmediateCard=window.shareImmediateCard;}catch(e){}
   try { shareImmediateValidationVideo = window.shareImmediateValidationVideo; } catch (e) {}
 })();
 </script>
+<!-- =========================================================================
+     v.00196: Tags de color clickeables como filtro en "Todas las aulas"
+     Preserva diseño, estructura, PDFs, iconos, backups .drmac y lógica.
+     ========================================================================= -->
+<style id="dashboard-v00196-tag-filter-styles">
+.immediate-room-state-legend .immediate-aula-pill[data-room-state] {
+  cursor: pointer;
+  user-select: none;
+  transition: opacity 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+.immediate-room-state-legend .immediate-aula-pill[data-room-state]:hover {
+  transform: translateY(-1px);
+  filter: brightness(0.97);
+}
+.immediate-room-state-legend .immediate-aula-pill[data-room-state]:focus-visible {
+  outline: 2px solid #21417f;
+  outline-offset: 2px;
+}
+.immediate-room-state-legend.v196-has-filter .immediate-aula-pill[data-room-state]:not(.v196-tag-active) {
+  opacity: 0.45;
+}
+.immediate-room-state-legend .immediate-aula-pill[data-room-state].v196-tag-active {
+  opacity: 1;
+  box-shadow: 0 0 0 2px #21417f !important;
+  transform: translateY(-1px);
+}
+</style>
 
+<script id="dashboard-v00196-tag-filter-script">
+(function () {
+  'use strict';
+
+  const V196_STATE_TAGS = [
+    { cls: 'state-class-now', label: 'En clase' },
+    { cls: 'state-class-started-hour', label: 'Clase que inició en la presente hora' },
+    { cls: 'state-reservation-now', label: 'En reserva' },
+    { cls: 'state-available-now', label: 'Disponible' },
+    { cls: 'state-available-next', label: 'Disponible, próxima clase' },
+    { cls: 'state-class-next', label: 'Clases continuas' },
+    { cls: 'state-ending-free-next', label: 'Termina la presente hora; disponible la siguiente hora' }
+  ];
+
+  let v196ActiveStateFilter = '';
+  let v196LastPavilion = '';
+
+  function v196GetStateLabel(cls) {
+    const found = V196_STATE_TAGS.find((item) => item.cls === cls);
+    return found ? found.label : '';
+  }
+
+  function v196CardMatchesState(card, stateClass) {
+    if (!stateClass) return true;
+    if (!card) return false;
+    const pill = card.querySelector(':scope > summary .immediate-aula-pill');
+    if (pill && pill.classList.contains(stateClass)) return true;
+    // Respaldo mediante el estado calculado del modelo
+    const idx = parseInt(card.getAttribute('data-entry-index') || '', 10);
+    const list = currentImmediateActionState && currentImmediateActionState.actionData
+      ? currentImmediateActionState.actionData.allRooms : null;
+    if (!Number.isNaN(idx) && Array.isArray(list) && list[idx] && typeof getImmediateRoomStateCapsule === 'function') {
+      return getImmediateRoomStateCapsule(list[idx], { key: 'allRooms' }).cls === stateClass;
+    }
+    return false;
+  }
+
+  function v196SyncLegendUI() {
+    const legend = document.querySelector('#immediateActionTimeSummary .immediate-room-state-legend');
+    if (!legend) return;
+    const hasFilter = !!v196ActiveStateFilter;
+    legend.classList.toggle('v196-has-filter', hasFilter);
+    legend.querySelectorAll('.immediate-aula-pill[data-room-state]').forEach((tag) => {
+      const cls = tag.getAttribute('data-room-state') || '';
+      const active = hasFilter && cls === v196ActiveStateFilter;
+      tag.classList.toggle('v196-tag-active', active);
+      tag.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  function v196SyncEmptyStateNotice(visibleCount) {
+    const container = document.getElementById('immediateActionResultsContainer');
+    if (!container) return;
+    let emptyEl = document.getElementById('v196EmptyStateFilter');
+    if (currentImmediateActionKey === 'allRooms' && v196ActiveStateFilter && visibleCount === 0) {
+      const label = v196GetStateLabel(v196ActiveStateFilter);
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.id = 'v196EmptyStateFilter';
+        emptyEl.className = 'immediate-empty-state';
+        const addWrap = container.querySelector('.immediate-add-custom-card-wrap');
+        if (addWrap) container.insertBefore(emptyEl, addWrap);
+        else container.appendChild(emptyEl);
+      }
+      emptyEl.innerHTML = `<i class="bi bi-funnel"></i> No hay ambientes en estado <strong>${escapeHtml(label)}</strong> en este momento. Haga clic nuevamente en el tag para ver todos los ambientes.`;
+    } else if (emptyEl) {
+      emptyEl.remove();
+    }
+  }
+
+  function v196UpdateSummaryCountNumber(total) {
+    const summary = document.getElementById('immediateActionTimeSummary');
+    if (!summary) return;
+    const strongs = Array.from(summary.querySelectorAll('strong'));
+    // Ubica el <strong> que precede a " resultado(s)" sin alterar el nombre del pabellón
+    const countStrong = strongs.find((el) => {
+      const nextText = el.nextSibling && el.nextSibling.nodeType === 3 ? el.nextSibling.nodeValue || '' : '';
+      return /resultado\(s\)/i.test(nextText);
+    }) || strongs.find((el) => /^\d+$/.test((el.textContent || '').trim()));
+    if (countStrong) countStrong.textContent = String(total);
+  }
+
+  function v196ApplyStateFilterAndCount() {
+    const isAllRooms = currentImmediateActionKey === 'allRooms';
+    const activeState = isAllRooms ? v196ActiveStateFilter : '';
+
+    if (isAllRooms && activeState) {
+      document.querySelectorAll('#immediateActionResultsContainer details.immediate-card-collapsible').forEach((card) => {
+        if (!card.hidden && !v196CardMatchesState(card, activeState)) {
+          card.hidden = true;
+          if (card.dataset.searchWasOpen === '0') card.open = false;
+        }
+      });
+    }
+
+    let total = 0;
+    const floors = Array.from(document.querySelectorAll('#immediateActionResultsContainer .immediate-floor-block'));
+    floors.forEach((floor) => {
+      const cards = Array.from(floor.querySelectorAll(':scope > .immediate-card-grid > details.immediate-card-collapsible'));
+      const count = cards.filter((card) => !card.hidden).length;
+      total += count;
+      const countEl = floor.querySelector(':scope > .immediate-floor-header .immediate-floor-count');
+      if (countEl) countEl.innerHTML = `<i class="bi bi-grid"></i> ${count} resultado(s)`;
+      floor.classList.toggle('immediate-search-empty-floor', count === 0);
+    });
+    if (!floors.length) {
+      total = Array.from(document.querySelectorAll('#immediateActionResultsContainer details.immediate-card-collapsible'))
+        .filter((card) => !card.hidden).length;
+    }
+
+    v196UpdateSummaryCountNumber(total);
+    v196SyncLegendUI();
+    v196SyncEmptyStateNotice(total);
+    return total;
+  }
+
+  window.toggleImmediateAllRoomsStateFilter = function (stateClass) {
+    if (currentImmediateActionKey !== 'allRooms' || !stateClass) return;
+    v196ActiveStateFilter = (v196ActiveStateFilter === stateClass) ? '' : stateClass;
+
+    const searchQuery = typeof immediateAllRoomsSearchValue === 'string'
+      ? immediateAllRoomsSearchValue.trim() : '';
+
+    if (searchQuery && typeof filterImmediateActionCards === 'function') {
+      // Reevalúa la búsqueda textual y luego aplica el filtro de estado activo
+      filterImmediateActionCards(immediateAllRoomsSearchValue);
+      v196SyncLegendUI();
+      return;
+    }
+
+    // Sin búsqueda textual: restaura visibilidad base de tarjetas y aplica el estado seleccionado
+    document.querySelectorAll('#immediateActionResultsContainer details.immediate-card-collapsible').forEach((card) => {
+      card.hidden = !!(v196ActiveStateFilter && !v196CardMatchesState(card, v196ActiveStateFilter));
+    });
+    v196ApplyStateFilterAndCount();
+  };
+
+  // Mantiene exactamente los mismos 7 tags de colores de v.00187, haciéndolos interactivos
+  window.buildImmediateRoomStateLegend = function () {
+    const hasFilter = !!v196ActiveStateFilter;
+    const pills = V196_STATE_TAGS.map((tag) => {
+      const active = hasFilter && v196ActiveStateFilter === tag.cls;
+      return `<span class="immediate-aula-pill ${tag.cls}${active ? ' v196-tag-active' : ''}" role="button" tabindex="0" data-room-state="${tag.cls}" aria-pressed="${active ? 'true' : 'false'}" title="Filtrar por: ${escapeHtml(tag.label)} (clic nuevamente para ver todos)">${escapeHtml(tag.label)}</span>`;
+    }).join('');
+    return `<div class="immediate-room-state-legend${hasFilter ? ' v196-has-filter' : ''}" aria-label="Reseña y filtro de estados de las aulas">${pills}</div>`;
+  };
+  try { buildImmediateRoomStateLegend = window.buildImmediateRoomStateLegend; } catch (e) {}
+
+  // Garantiza que tanto el render por lotes (v00194) como la búsqueda respeten el filtro de tag activo
+  window.updateImmediateActionSearchCounts = function () {
+    return v196ApplyStateFilterAndCount();
+  };
+  try { updateImmediateActionSearchCounts = window.updateImmediateActionSearchCounts; } catch (e) {}
+
+  // Reinicia el filtro de tag al cambiar de apartado o de pabellón (lo conserva al refrescar la misma vista)
+  const v196PrevShowResults = window.showImmediateActionResults;
+  if (typeof v196PrevShowResults === 'function') {
+    window.showImmediateActionResults = function (actionKey, options = {}) {
+      const currentPav = typeof currentImmediatePavilion !== 'undefined' ? String(currentImmediatePavilion || '') : '';
+      if (actionKey !== 'allRooms' || (v196LastPavilion && v196LastPavilion !== currentPav)) {
+        v196ActiveStateFilter = '';
+      }
+      v196LastPavilion = currentPav;
+      return v196PrevShowResults.apply(this, arguments);
+    };
+    try { showImmediateActionResults = window.showImmediateActionResults; } catch (e) {}
+  }
+
+  const v196PrevShowHome = window.showImmediateActionsHome;
+  if (typeof v196PrevShowHome === 'function') {
+    window.showImmediateActionsHome = function () {
+      v196ActiveStateFilter = '';
+      return v196PrevShowHome.apply(this, arguments);
+    };
+    try { showImmediateActionsHome = window.showImmediateActionsHome; } catch (e) {}
+  }
+
+  // Delegación de eventos para clic y teclado en los tags de la reseña
+  document.addEventListener('click', function (e) {
+    const tag = e.target && e.target.closest
+      ? e.target.closest('#immediateActionTimeSummary .immediate-room-state-legend .immediate-aula-pill[data-room-state]')
+      : null;
+    if (!tag) return;
+    e.preventDefault();
+    window.toggleImmediateAllRoomsStateFilter(tag.getAttribute('data-room-state') || '');
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const tag = e.target && e.target.closest
+      ? e.target.closest('#immediateActionTimeSummary .immediate-room-state-legend .immediate-aula-pill[data-room-state]')
+      : null;
+    if (!tag) return;
+    e.preventDefault();
+    window.toggleImmediateAllRoomsStateFilter(tag.getAttribute('data-room-state') || '');
+  });
+})();
+</script>
 
 </body>
 </html>
